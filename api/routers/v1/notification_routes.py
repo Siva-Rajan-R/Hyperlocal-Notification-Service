@@ -297,10 +297,12 @@ async def get_notifications(
     collection = get_collection()
     or_conditions = [
         {"user_id": user_id},
+        {"user_ids": user_id},
         {"target_type": "all"}
     ]
-    if shop_id and shop_id != user_id:
+    if shop_id:
         or_conditions.append({"user_id": shop_id})
+        or_conditions.append({"user_ids": shop_id})
         or_conditions.append({"additional_metadata.shop_id": shop_id})
 
     query: dict = {"$or": or_conditions}
