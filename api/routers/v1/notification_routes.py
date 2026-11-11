@@ -47,6 +47,72 @@ def is_digital_store_notification(data_dict: dict) -> bool:
     return any(k in text for k in digital_keywords)
 
 
+def is_digital_store_customer_notification(data_dict: dict) -> bool:
+    """
+    Strictly match notifications meant for the Digital Store Customer mobile app.
+    Filters out InventQ merchant/ERP notifications (product create/update, purchase orders,
+    analytics sync, bulk inventory, POS offline orders, and merchant-only online order alerts).
+    """
+    meta = data_dict.get("additional_metadata") or {}
+    if not isinstance(meta, dict):
+        meta = {}
+
+    audience = str(meta.get("audience", "")).lower()
+    if audience in ("shop", "merchant", "admin", "retailer", "erp"):
+        return False
+    if meta.get("target_shop") is True:
+        return False
+
+    ntype = str(data_dict.get("type", "")).lower()
+    if ntype in ("customer_order_cancelled", "analytics_sync"):
+        return False
+
+    # Reject offline / POS / ERP-only metadata
+    channel = str(meta.get("channel", "")).lower()
+    origin = str(meta.get("origin") or meta.get("order_origin") or "").upper()
+    meta_type = str(meta.get("type", "")).lower()
+    if channel == "pos" or origin == "OFFLINE" or meta.get("is_online") is False:
+        return False
+    if meta_type == "analytics_sync" or meta.get("purchase_id") or meta.get("product_id"):
+        return False
+
+    title = str(data_dict.get("title", "")).strip().lower()
+    merchant_or_erp_prefixes = (
+        "product created",
+        "product updated",
+        "product deleted",
+        "purchase created",
+        "purchase updated",
+        "bulk inventory",
+        "analytics sync",
+        "new order placed",
+        "new online order received",
+        "new return request",
+    )
+    if any(title.startswith(prefix) for prefix in merchant_or_erp_prefixes):
+        return False
+
+    if audience == "customer":
+        return True
+
+    event_type = str(meta.get("event_type", "")).upper()
+    if event_type in (
+        "SHOP_ANNOUNCEMENT",
+        "SHOP_VACATION_MODE",
+        "ORDER_STATUS",
+        "RETURN_REQUEST_CREATED",
+        "RETURN_REQUEST_UPDATED",
+        "RETURN_REQUEST_STATUS",
+    ):
+        return True
+
+    category = str(meta.get("category", "")).lower()
+    if category == "digital_store" or channel == "digital_store":
+        return True
+
+    return False
+
+
 def sanitize_for_json(obj):
     if isinstance(obj, ObjectId):
         return str(obj)
@@ -63,9 +129,18 @@ class ConnectionManager:
     def __init__(self):
         # Maps conn_key -> List of active WebSocket connections
         self.active_connections: Dict[str, List[WebSocket]] = {}
+        # Maps WebSocket -> client scope (e.g. 'digital_store' for customer mobile app)
+        self.socket_scopes: Dict[WebSocket, str] = {}
 
-    async def connect(self, conn_keys: List[str], websocket: WebSocket):
+    async def connect(
+        self,
+        conn_keys: List[str],
+        websocket: WebSocket,
+        scope: Optional[str] = None,
+    ):
         await websocket.accept()
+        if scope:
+            self.socket_scopes[websocket] = scope.strip().lower()
         for key in conn_keys:
             if not key:
                 continue
@@ -73,9 +148,10 @@ class ConnectionManager:
                 self.active_connections[key] = []
             if websocket not in self.active_connections[key]:
                 self.active_connections[key].append(websocket)
-        ic(f"[WS Connect] Registered connection for keys: {conn_keys}")
+        ic(f"[WS Connect] Registered connection for keys: {conn_keys}, scope={scope}")
 
     def disconnect(self, websocket: WebSocket):
+        self.socket_scopes.pop(websocket, None)
         keys_to_delete = []
         for key, sockets in self.active_connections.items():
             if websocket in sockets:
@@ -85,6 +161,12 @@ class ConnectionManager:
         for key in keys_to_delete:
             del self.active_connections[key]
         ic(f"[WS Disconnect] Socket removed from active connections")
+
+    def _should_deliver_to_socket(self, ws: WebSocket, safe_message: dict) -> bool:
+        scope = self.socket_scopes.get(ws, "")
+        if scope in ("digital_store", "digitalstore", "customer"):
+            return is_digital_store_customer_notification(safe_message)
+        return True
 
     async def send_personal_message(self, message: dict, targets: List[str]) -> bool:
         """Sends message to all active tabs/connections matching any of the targets. Avoids duplicate delivery to same socket."""
@@ -102,6 +184,8 @@ class ConnectionManager:
             dead_sockets = []
             for ws in list(websockets):
                 if ws in delivered_sockets:
+                    continue
+                if not self._should_deliver_to_socket(ws, safe_message):
                     continue
                 try:
                     await ws.send_json(safe_message)
@@ -124,6 +208,8 @@ class ConnectionManager:
             for ws in list(websockets):
                 if ws in delivered_sockets:
                     continue
+                if not self._should_deliver_to_socket(ws, safe_message):
+                    continue
                 try:
                     await ws.send_json(safe_message)
                     delivered_sockets.add(ws)
@@ -138,13 +224,16 @@ manager = ConnectionManager()
 async def websocket_endpoint(
     websocket: WebSocket,
     user_id: str,
-    shop_id: Optional[str] = Query(None)
+    shop_id: Optional[str] = Query(None),
+    scope: Optional[str] = Query(None),
+    audience: Optional[str] = Query(None),
 ):
     effective_shop_id = shop_id or websocket.query_params.get("shop_id")
+    effective_scope = scope or websocket.query_params.get("scope") or audience or websocket.query_params.get("audience")
     keys = [user_id]
     if effective_shop_id and effective_shop_id != user_id:
         keys.append(effective_shop_id)
-    await manager.connect(keys, websocket)
+    await manager.connect(keys, websocket, scope=effective_scope)
     try:
         # Keep connection open, handle heartbeats / client messages
         while True:
@@ -162,13 +251,16 @@ async def websocket_endpoint_typed(
     websocket: WebSocket,
     user_id: str,
     target_type: str,
-    shop_id: Optional[str] = Query(None)
+    shop_id: Optional[str] = Query(None),
+    scope: Optional[str] = Query(None),
+    audience: Optional[str] = Query(None),
 ):
     effective_shop_id = shop_id or websocket.query_params.get("shop_id")
+    effective_scope = scope or websocket.query_params.get("scope") or audience or websocket.query_params.get("audience")
     keys = [user_id, f"{target_type}:{user_id}"]
     if effective_shop_id and effective_shop_id != user_id:
         keys.extend([effective_shop_id, f"{target_type}:{effective_shop_id}"])
-    await manager.connect(keys, websocket)
+    await manager.connect(keys, websocket, scope=effective_scope)
     try:
         while True:
             data = await websocket.receive_text()
@@ -246,11 +338,6 @@ async def send_notification(data: NotificationCreateSchema):
     stored_count = 0
     created_ids = []
 
-    # Gather all potential target keys for websocket delivery (user_id, shop_id, user_ids)
-    all_push_targets = list(target_users)
-    if meta_shop_id and meta_shop_id not in all_push_targets:
-        all_push_targets.append(meta_shop_id)
-
     for user_id in target_users:
         user_notif = {**base_notif_data, "user_id": user_id}
         
@@ -260,7 +347,7 @@ async def send_notification(data: NotificationCreateSchema):
         created_ids.append(notif_id)
         stored_count += 1
         
-        # Live push to active WebSocket connection(s) (ensure strictly clean JSON types)
+        # Live push ONLY to the recipient's WebSocket connection(s)
         ws_payload = {
             "id": notif_id,
             "title": data.title,
@@ -274,7 +361,8 @@ async def send_notification(data: NotificationCreateSchema):
             "additional_metadata": data.additional_metadata or {}
         }
         
-        was_sent = await manager.send_personal_message(ws_payload, all_push_targets)
+        user_push_targets = [user_id]
+        was_sent = await manager.send_personal_message(ws_payload, user_push_targets)
         if was_sent:
             sent_count += 1
 
@@ -292,9 +380,16 @@ async def get_notifications(
     shop_id: Optional[str] = Query(None, description="Shop ID"),
     unread_only: bool = Query(False, description="Filter only unread notifications"),
     limit: int = Query(100, description="Max notifications to fetch"),
-    environment: Optional[str] = Query(None, description="Current environment (production vs development)")
+    environment: Optional[str] = Query(None, description="Current environment (production vs development)"),
+    scope: Optional[str] = Query(None, description="App scope filter (e.g. digital_store)"),
+    audience: Optional[str] = Query(None, description="Audience filter (e.g. customer)")
 ):
     collection = get_collection()
+    is_customer_app = (
+        (scope or "").strip().lower() in ("digital_store", "digitalstore", "customer")
+        or (audience or "").strip().lower() == "customer"
+    )
+
     or_conditions = [
         {"user_id": user_id},
         {"user_ids": user_id},
@@ -309,8 +404,11 @@ async def get_notifications(
     if unread_only:
         query["is_read"] = False
 
-    cursor = collection.find(query).sort("created_at", -1).limit(limit)
-    notifications = await cursor.to_list(length=limit)
+    # Fetch extra candidate documents when filtering client-side so older ERP notifications
+    # do not crowd out genuine Digital Store customer notifications.
+    fetch_limit = max(limit * 5, 300) if is_customer_app else limit
+    cursor = collection.find(query).sort("created_at", -1).limit(fetch_limit)
+    notifications = await cursor.to_list(length=fetch_limit)
     
     result = []
     seen_ids = set()
@@ -328,6 +426,10 @@ async def get_notifications(
         if "is_read" not in notif:
             notif["is_read"] = False
         result.append(notif)
+
+    if is_customer_app:
+        result = [n for n in result if is_digital_store_customer_notification(n)][:limit]
+        return result
         
     from core.configs.settings_config import SETTINGS
     is_prod = False
