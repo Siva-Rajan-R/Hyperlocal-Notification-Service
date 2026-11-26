@@ -290,12 +290,6 @@ async def send_notification(data: NotificationCreateSchema):
         "additional_metadata": data.additional_metadata or {}
     }
 
-    from core.configs.settings_config import SETTINGS
-    if SETTINGS.ENVIRONMENT and SETTINGS.ENVIRONMENT.lower() in ("production", "prod"):
-        if not is_digital_store_notification(base_notif_data):
-            ic("[PROD FILTER] Suppressed non-digital-store notification in production:", data.title)
-            return {"status": "suppressed_in_production", "title": data.title}
-
     # Case A: Broadcast to ALL connected users
     if data.target_type == "all":
         # Always store the broadcast notification in MongoDB
@@ -430,16 +424,6 @@ async def get_notifications(
     if is_customer_app:
         result = [n for n in result if is_digital_store_customer_notification(n)][:limit]
         return result
-        
-    from core.configs.settings_config import SETTINGS
-    is_prod = False
-    if environment and environment.lower() in ("production", "prod"):
-        is_prod = True
-    elif SETTINGS.ENVIRONMENT and SETTINGS.ENVIRONMENT.lower() in ("production", "prod"):
-        is_prod = True
-        
-    if is_prod:
-        result = [n for n in result if is_digital_store_notification(n)]
         
     return result
 
