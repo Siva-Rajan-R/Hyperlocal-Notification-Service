@@ -9,6 +9,7 @@ class NotificationCreateSchema(BaseModel):
     type: str = "info"  # info, error, warning, success, announcement
     target_type: str = "particular" # all, particular
     user_ids: Optional[List[str]] = None # list of specific users for announcement
+    environment: Optional[str] = None
     additional_metadata: Optional[dict] = Field(default_factory=dict)
 
 class NotificationResponseSchema(BaseModel):

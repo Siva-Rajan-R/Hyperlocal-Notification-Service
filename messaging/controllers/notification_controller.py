@@ -9,7 +9,12 @@ async def notification_message_controller(msg: AbstractIncomingMessage):
         try:
             payload = orjson.loads(msg.body)
             ic("Received notification via message queue:", payload)
-            
+
+            if isinstance(payload, dict) and not payload.get("environment"):
+                meta = payload.get("additional_metadata")
+                if isinstance(meta, dict) and meta.get("environment"):
+                    payload["environment"] = meta.get("environment")
+
             # Convert payload to Pydantic schema
             notif_schema = NotificationCreateSchema(**payload)
             

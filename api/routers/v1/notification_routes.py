@@ -5,6 +5,7 @@ from datetime import datetime
 from bson import ObjectId
 from schemas.v1.notification_schemas import NotificationCreateSchema, MarkAllReadSchema
 from infras.db.mongo import get_collection
+from core.configs.settings_config import SETTINGS
 from icecream import ic
 
 router = APIRouter(prefix="/notifications", tags=["Notifications"])
@@ -278,12 +279,15 @@ async def websocket_endpoint_typed(
 async def send_notification(data: NotificationCreateSchema):
     collection = get_collection()
     now = datetime.utcnow()
-    
+    raw_env = data.environment or (data.additional_metadata or {}).get("environment") or SETTINGS.ENVIRONMENT
+    notif_env = str(getattr(raw_env, "value", raw_env)).strip().lower() if raw_env is not None else None
+
     base_notif_data = {
         "title": data.title,
         "message": data.message,
         "type": data.type or "info",
         "target_type": data.target_type,
+        "environment": notif_env,
         "is_read": False,
         "read_at": None,
         "created_at": now,
@@ -305,6 +309,7 @@ async def send_notification(data: NotificationCreateSchema):
             "type": data.type or "info",
             "target_type": "all",
             "user_id": None,
+            "environment": notif_env,
             "is_read": False,
             "read_at": None,
             "created_at": now.isoformat(),
@@ -318,9 +323,11 @@ async def send_notification(data: NotificationCreateSchema):
     if data.user_id and data.user_id not in target_users:
         target_users.append(data.user_id)
 
-    meta_shop_id = None
-    if data.additional_metadata and isinstance(data.additional_metadata, dict):
-        meta_shop_id = data.additional_metadata.get("shop_id")
+    meta = data.additional_metadata if isinstance(data.additional_metadata, dict) else {}
+    meta_shop_id = meta.get("shop_id")
+    audience = str(meta.get("audience", "")).strip().lower()
+    scope = str(meta.get("scope", "")).strip().lower()
+    is_customer_only = (audience == "customer" or scope == "digital_store")
 
     if not target_users and meta_shop_id:
         target_users.append(meta_shop_id)
@@ -349,6 +356,7 @@ async def send_notification(data: NotificationCreateSchema):
             "type": data.type or "info",
             "target_type": data.target_type or "particular",
             "user_id": user_id,
+            "environment": notif_env,
             "is_read": False,
             "read_at": None,
             "created_at": now.isoformat(),
@@ -356,6 +364,8 @@ async def send_notification(data: NotificationCreateSchema):
         }
         
         user_push_targets = [user_id]
+        if meta_shop_id and not is_customer_only and meta_shop_id not in user_push_targets:
+            user_push_targets.append(meta_shop_id)
         was_sent = await manager.send_personal_message(ws_payload, user_push_targets)
         if was_sent:
             sent_count += 1
